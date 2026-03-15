@@ -24,7 +24,7 @@ from micropython import const
 import time
 
 
-_CMD_TIMEOUT = const(100)
+_CMD_TIMEOUT = const(300)
 
 _R1_IDLE_STATE = const(1 << 0)
 # R1_ERASE_RESET = const(1 << 1)
@@ -223,9 +223,15 @@ class SDCard:
             self.spi.write(b"\xff")
             return
 
-        # wait for write to finish
-        while self.spi.read(1, 0xFF)[0] == 0:
-            pass
+        # wait for write to finish (with timeout to avoid infinite hang)
+        for _ in range(_CMD_TIMEOUT):
+            if self.spi.read(1, 0xFF)[0] != 0:
+                break
+            time.sleep_ms(1)
+        else:
+            self.cs(1)
+            self.spi.write(b"\xff")
+            raise OSError("write timeout")
 
         self.cs(1)
         self.spi.write(b"\xff")
@@ -234,9 +240,14 @@ class SDCard:
         self.cs(0)
         self.spi.read(1, token)
         self.spi.write(b"\xff")
-        # wait for write to finish
-        while self.spi.read(1, 0xFF)[0] == 0x00:
-            pass
+        # wait for write to finish (with timeout to avoid infinite hang)
+        for _ in range(_CMD_TIMEOUT):
+            if self.spi.read(1, 0xFF)[0] != 0x00:
+                break
+            time.sleep_ms(1)
+        else:
+            self.cs(1)
+            raise OSError("write_token timeout")
 
         self.cs(1)
         self.spi.write(b"\xff")

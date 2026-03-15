@@ -11,7 +11,9 @@ import display
 import wifi
 import sdlog
 import audio
+import wifi_config_store
 from config import WIFI_SSID, WIFI_PASSWORD, WIFI_NETWORKS, I2C_SCL_PIN, I2C_SDA_PIN, I2C_FREQUENCY, TIMEZONE_OFFSET, LOG_INTERVAL, TOUCH_ENABLED
+_BASE_WIFI_NETWORKS = list(WIFI_NETWORKS)  # preserve original for clean reloads
 
 print("[Main] ESP32 EnvMonitor starting...")
 
@@ -28,6 +30,11 @@ display.boot_title()
 time.sleep_ms(500)
 
 # Phase 3: Init systems with progress bar
+# Load WiFi networks from storage (file takes precedence over config.py)
+_file_nets = wifi_config_store.load_networks()
+if _file_nets:
+    WIFI_NETWORKS = _file_nets + _BASE_WIFI_NETWORKS
+
 display.boot_progress(5, "Connecting WiFi...")
 ip, wifi_ok = wifi.connect_multi(WIFI_NETWORKS)
 if wifi_ok:
@@ -127,6 +134,10 @@ if TOUCH_ENABLED:
     except Exception as e:
         print("[Main] Touch init error:", e)
 
+# Modules lazy-loaded on first use to save boot RAM
+graph_mod = None
+wifi_config_ui_mod = None
+
 # RGB LED - common anode (low = on)
 led_r = machine.Pin(22, machine.Pin.OUT, value=1)
 led_g = machine.Pin(16, machine.Pin.OUT, value=1)
@@ -194,6 +205,19 @@ TOUCH_ZONES = {
     'time':     (_x0 + 2 * (_card_w + _gap), _row3_y, _card_w, _card_h),
 }
 
+# Add status bar touch zone only if touch is enabled
+if TOUCH_ENABLED:
+    TOUCH_ZONES['status_bar'] = (0, display.H - 18, display.W, 18)
+
+# Zones that open a history graph (zone name → graph field)
+# Note: 'temp' is handled separately above and intentionally excluded here
+_GRAPH_ZONES = {
+    'co2':      'co2',
+    'humid':    'humidity',
+    'light':    'lux',
+    'pressure': 'pressure',
+}
+
 def _zone_hit(tx, ty):
     """Return which zone was tapped, or None."""
     for name, (zx, zy, zw, zh) in TOUCH_ZONES.items():
@@ -205,6 +229,55 @@ touch_prev = False
 
 # Alternate C/F each cycle
 show_f = True
+
+
+def _show_graph(field):
+    """
+    Draw a full-screen history graph for `field`, then block until the user
+    taps the screen (or 10 s on non-touch builds).  Clears screen before
+    reading so the user sees a brief 'Reading SD...' message.
+    """
+    global graph_mod
+    if graph_mod is None:
+        try:
+            import graph as _g
+            graph_mod = _g
+        except Exception as e:
+            print("[Graph] Import error:", e)
+            return
+    # Brief loading screen
+    display.fill_screen(display.BLACK)
+    ldg = 'Reading SD card...'
+    display.draw_text(ldg,
+                      (display.W - display.text_px(ldg, 1)) // 2, 150,
+                      display.CYAN, display.BLACK, 1)
+    # Render graph (clears screen and draws)
+    graph_mod.draw(field, show_f)
+    # Wait for a tap (or 10 s timeout on non-touch hardware)
+    if touch_mod:
+        touched = False
+        while not touched:
+            try:
+                p = touch_mod.read()
+            except:
+                p = None
+            if p is not None:
+                # wait for finger lift (2 s timeout to avoid hang)
+                deadline = time.ticks_add(time.ticks_ms(), 2000)
+                while time.ticks_diff(deadline, time.ticks_ms()) > 0:
+                    try:
+                        r = touch_mod.read()
+                    except:
+                        r = None
+                    if r is None:
+                        break
+                    time.sleep_ms(20)
+                touched = True
+            time.sleep_ms(50)
+    else:
+        time.sleep(10)
+    # Clear graph before dashboard redraws
+    display.fill_screen(display.BLACK)
 loop_count = 0
 NTP_RESYNC_CYCLES = int(3600 / LOG_INTERVAL)  # resync every hour
 WIFI_CHECK_CYCLES = int(60 / LOG_INTERVAL)    # check wifi every minute
@@ -325,18 +398,10 @@ while True:
                     print("[Touch] {} at ({},{})".format(zone, pos[0], pos[1]))
 
                 if zone == 'temp':
-                    # Toggle C/F and refresh immediately
-                    show_f = not show_f
-                    unit = "F" if show_f else "C"
-                    if show_f:
-                        temp_val = temp_c_log * 9.0 / 5.0 + 32.0
-                    else:
-                        temp_val = temp_c_log
-                    display.draw_card(
-                        TOUCH_ZONES['temp'][0], TOUCH_ZONES['temp'][1],
-                        _card_w, _card_h,
-                        "TEMP", "{:.1f}".format(temp_val), unit, display.ORANGE)
-                    print("[Touch] Temp unit:", unit)
+                    print("[Touch] TEMP graph")
+                    _show_graph('temp_c')
+                    gc.collect()
+                    break  # exit touch loop → main loop redraws dashboard
 
                 elif zone == 'wifi':
                     # Show WiFi network details (reconnect if not connected)
@@ -395,23 +460,30 @@ while True:
                     display.draw_text("Up: {}h {}m".format(up_h, up_m % 60), ox + 240, oy + 46, display.LTGRAY, display.DKBLUE, 1)
                     print("[Touch] Time:{} {} NTP:{}".format(ts, ds, ntp_str))
 
-                elif zone == 'co2':
-                    # Flash CO2 level detail
-                    if co2 < 400:
-                        msg, clr = "Outdoor", display.GREEN
-                    elif co2 < 1000:
-                        msg, clr = "Good", display.GREEN
-                    elif co2 < 1500:
-                        msg, clr = "Ventilate", display.YELLOW
-                    elif co2 < 2000:
-                        msg, clr = "Poor!", display.ORANGE
-                    else:
-                        msg, clr = "Danger!", display.RED
-                    display.draw_card(
-                        TOUCH_ZONES['co2'][0], TOUCH_ZONES['co2'][1],
-                        _card_w, _card_h,
-                        "CO2 " + str(co2), msg, "ppm", clr)
-                    print("[Touch] CO2 detail:", msg)
+                elif zone in _GRAPH_ZONES:
+                    print("[Touch] {} graph".format(zone.upper()))
+                    _show_graph(_GRAPH_ZONES[zone])
+                    gc.collect()
+                    break
+
+                elif zone == 'status_bar':
+                    # Enter WiFi config mode
+                    print("[Touch] Status bar - opening WiFi config")
+                    if wifi_config_ui_mod is None:
+                        import wifi_config_ui as _wcui
+                        wifi_config_ui_mod = _wcui
+                    modified = wifi_config_ui_mod.show()
+                    if modified:
+                        # Rebuild network list from file + original config (avoids unbounded growth)
+                        _file_nets = wifi_config_store.load_networks()
+                        WIFI_NETWORKS = (_file_nets + _BASE_WIFI_NETWORKS) if _file_nets else list(_BASE_WIFI_NETWORKS)
+                        ip, wifi_ok = wifi.connect_multi(WIFI_NETWORKS)
+                        if wifi_ok:
+                            print("[Main] WiFi reconnected:", ip)
+                    # Redraw dashboard
+                    display.fill_screen(display.BLACK)
+                    gc.collect()
+                    break  # Exit touch loop to refresh dashboard
 
                 touch_prev = True
             elif pos is None:
