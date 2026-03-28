@@ -10,15 +10,6 @@ import time
 import gc
 
 
-# UI States
-STATE_NETWORK_LIST = 0
-STATE_INPUT_SSID = 1
-STATE_INPUT_PASS = 2
-STATE_CONNECTING = 3
-STATE_SUCCESS = 4
-STATE_ERROR = 5
-
-
 def show():
     """
     Display WiFi configuration UI and handle user interaction.
@@ -32,8 +23,10 @@ def show():
     scanned_networks = []
     show_scan_list = False
     
-    # Import touch module
-    import touch
+    try:
+        import touch
+    except ImportError:
+        return False
     
     while True:
         if show_scan_list:
@@ -72,7 +65,7 @@ def show():
                 elif pos is None:
                     touch_prev = False
                 
-                time.sleep_ms(50)
+                time.sleep_ms(20)
         
         else:
             # Show configured networks
@@ -117,7 +110,7 @@ def show():
                 elif pos is None:
                     touch_prev = False
                 
-                time.sleep_ms(50)
+                time.sleep_ms(20)
 
 
 def _draw_network_list(networks):
@@ -219,116 +212,58 @@ def _draw_scan_list(scanned_networks):
             y += 38
 
 
+def _connect_and_save(ssid, password, networks):
+    """Try to connect to ssid/password, append+save regardless, show result status."""
+    _show_status("Connecting to " + ssid + "...", display.YELLOW, 0)
+    ip, success = wifi.connect(ssid, password, timeout=15)
+    networks.append((ssid, password))
+    wifi_config_store.save_networks(networks)
+    if success:
+        _show_status("Connected! IP: " + ip, display.GREEN, 2000)
+    else:
+        _show_status("Connection failed: " + ip, display.RED, 2000)
+    return True
+
+
 def _handle_add_scanned_network(ssid, networks):
-    """
-    Handle adding a scanned network.
-    Prompts for password and adds to network list.
-    Returns True if network added, False otherwise.
-    """
-    # Check for duplicate
+    """Prompt for password then add a scanned network. Returns True if added."""
     for existing_ssid, _ in networks:
         if existing_ssid == ssid:
             _show_status("Network already configured", display.ORANGE, 2000)
             return False
-    
-    # Get password
     kb = Keyboard()
     password, confirmed = kb.show(prompt="Password for " + ssid, initial_text="")
     if not confirmed:
         return False
-    
-    # Validate password
     password = password.strip()
     if password and len(password) < 8:
         _show_status("Password must be 8+ chars or empty", display.RED, 2000)
         return False
-    
-    # Test connection
-    _show_status("Connecting to " + ssid + "...", display.YELLOW, 0)
-    
-    ip, success = wifi.connect(ssid, password, timeout=15)
-    
-    if success:
-        # Add to network list
-        networks.append((ssid, password))
-        
-        # Save to storage
-        if wifi_config_store.save_networks(networks):
-            _show_status("Connected! IP: " + ip, display.GREEN, 2000)
-            return True
-        else:
-            _show_status("Saved but storage error", display.ORANGE, 2000)
-            return True
-    else:
-        # Connection failed but still save
-        networks.append((ssid, password))
-        wifi_config_store.save_networks(networks)
-        _show_status("Connection failed: " + ip, display.RED, 2000)
-        return True
+    return _connect_and_save(ssid, password, networks)
 
 
 def _handle_add_network(networks):
-    """
-    Handle add network workflow:
-    1. Get SSID via keyboard
-    2. Get password via keyboard
-    3. Validate inputs
-    4. Test connection
-    5. Save to config if successful
-    Returns True if network added, False otherwise
-    """
+    """Prompt for SSID + password then add manually. Returns True if added."""
     kb = Keyboard()
-    
-    # Get SSID
     ssid, confirmed = kb.show(prompt="Enter WiFi SSID", initial_text="")
     if not confirmed:
         return False
-    
-    # Validate SSID
     ssid = ssid.strip()
     if not ssid:
         _show_status("SSID cannot be empty", display.RED, 2000)
         return False
-    
-    # Check for duplicate
     for existing_ssid, _ in networks:
         if existing_ssid == ssid:
             _show_status("Network already configured", display.ORANGE, 2000)
             return False
-    
-    # Get password
     password, confirmed = kb.show(prompt="Enter Password (8+ chars)", initial_text="")
     if not confirmed:
         return False
-    
-    # Validate password
     password = password.strip()
     if password and len(password) < 8:
         _show_status("Password must be 8+ chars or empty", display.RED, 2000)
         return False
-    
-    # Test connection
-    _show_status("Connecting to " + ssid + "...", display.YELLOW, 0)
-    
-    ip, success = wifi.connect(ssid, password, timeout=15)
-    
-    if success:
-        # Add to network list
-        networks.append((ssid, password))
-        
-        # Save to storage
-        if wifi_config_store.save_networks(networks):
-            _show_status("Connected! IP: " + ip, display.GREEN, 2000)
-            return True
-        else:
-            _show_status("Saved but storage error", display.ORANGE, 2000)
-            return True
-    else:
-        # Connection failed but still save
-        networks.append((ssid, password))
-        wifi_config_store.save_networks(networks)
-        _show_status("Connection failed: " + ip, display.RED, 2000)
-        return True
+    return _connect_and_save(ssid, password, networks)
 
 
 def _show_status(message, color, duration_ms):

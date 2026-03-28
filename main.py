@@ -5,6 +5,7 @@ Displays on 4.0" ST7796S TFT in landscape
 """
 import time
 import gc
+import os
 import machine
 import ntptime
 import display
@@ -12,7 +13,7 @@ import wifi
 import sdlog
 import audio
 import wifi_config_store
-from config import WIFI_SSID, WIFI_PASSWORD, WIFI_NETWORKS, I2C_SCL_PIN, I2C_SDA_PIN, I2C_FREQUENCY, TIMEZONE_OFFSET, LOG_INTERVAL, TOUCH_ENABLED
+from config import WIFI_SSID, WIFI_PASSWORD, WIFI_NETWORKS, I2C_SCL_PIN, I2C_SDA_PIN, I2C_FREQUENCY, TIMEZONE_OFFSET, LOG_INTERVAL, TOUCH_ENABLED, CO2_WARN_PPM, CO2_ALERT_PPM, HUMIDITY_ALERT_PCT, DST_AUTO
 _BASE_WIFI_NETWORKS = list(WIFI_NETWORKS)  # preserve original for clean reloads
 
 print("[Main] ESP32 EnvMonitor starting...")
@@ -148,16 +149,18 @@ batt_adc = machine.ADC(machine.Pin(34))
 batt_adc.atten(machine.ADC.ATTN_11DB)  # Full range 0-3.3V
 
 def read_battery_pct():
-    """Read battery percentage from ADC. Returns -1 if no battery."""
+    """Read battery percentage and voltage from ADC.
+    Returns (pct, voltage). pct=-1 if no battery connected.
+    No battery + USB only reads ~4.08V (charging IC no-load output).
+    Real battery pulls voltage into 3.0-4.2V range.
+    """
     raw = batt_adc.read()
-    # ESP32 ADC is 12-bit (0-4095), with voltage divider on board
-    # Typical: 4.2V full = ~2.1V at ADC, 3.0V empty = ~1.5V at ADC
-    # With 11dB atten, ~0-3.6V range
     voltage = raw / 4095 * 3.6 * 2  # x2 for voltage divider
-    if voltage < 2.5:
-        return -1  # No battery connected
+    # < 2.5V: nothing connected; > 4.15V: USB only, no battery
+    if voltage < 2.5 or voltage > 4.15:
+        return -1, voltage
     pct = int((voltage - 3.0) / (4.2 - 3.0) * 100)
-    return max(0, min(100, pct))
+    return max(0, min(100, pct)), voltage
 
 def set_led(r, g, b):
     """Set RGB LED (1=on, 0=off). Inverted for common anode."""
@@ -166,9 +169,42 @@ def set_led(r, g, b):
     led_b.value(0 if b else 1)
 
 
+def _is_dst(t):
+    """US DST: 2nd Sunday in March 2am → 1st Sunday in November 2am.
+    t is a localtime tuple using standard (non-DST) offset."""
+    month = t[1]
+    if month < 3 or month > 11:
+        return False
+    if 3 < month < 11:
+        return True
+    day = t[2]
+    hour = t[3]
+    # weekday: MicroPython localtime index 6, 0=Mon 6=Sun
+    weekday = t[6]
+    # Day of first Sunday in this month
+    first_sun = 1 + (6 - (weekday - (day - 1)) % 7) % 7
+    if month == 3:   # DST starts 2nd Sunday
+        second_sun = first_sun + 7
+        if day != second_sun:
+            return day > second_sun
+        return hour >= 2
+    if month == 11:  # DST ends 1st Sunday
+        if day != first_sun:
+            return day < first_sun
+        return hour < 2
+
+
+def _tz():
+    """Return current UTC offset in hours, accounting for DST."""
+    if not DST_AUTO:
+        return TIMEZONE_OFFSET
+    t = time.localtime(time.time() + TIMEZONE_OFFSET * 3600)
+    return TIMEZONE_OFFSET + (1 if _is_dst(t) else 0)
+
+
 def get_time_str():
     """Get formatted time string with timezone offset"""
-    t = time.localtime(time.time() + TIMEZONE_OFFSET * 3600)
+    t = time.localtime(time.time() + _tz() * 3600)
     h = t[3]
     ampm = "AM" if h < 12 else "PM"
     h12 = h % 12
@@ -179,7 +215,7 @@ def get_time_str():
 
 def get_date_str():
     """Get formatted date string M-D-YY"""
-    t = time.localtime(time.time() + TIMEZONE_OFFSET * 3600)
+    t = time.localtime(time.time() + _tz() * 3600)
     return "{}-{}-{}".format(t[1], t[2], t[0] % 100)
 
 
@@ -230,6 +266,22 @@ touch_prev = False
 # Alternate C/F each cycle
 show_f = True
 
+# Battery charging detection via sliding voltage window
+import collections as _collections
+_BATT_WINDOW = 30                        # ~2.5 min at 5s LOG_INTERVAL
+_batt_samples = _collections.deque((), _BATT_WINDOW)
+_charging = False
+
+
+def _drain_touch():
+    """Wait for T_IRQ to go high (finger lifted), up to 400 ms."""
+    if touch_mod:
+        deadline = time.ticks_add(time.ticks_ms(), 400)
+        while time.ticks_diff(deadline, time.ticks_ms()) > 0:
+            if touch_mod.T_IRQ.value() != 0:
+                break
+            time.sleep_ms(10)
+
 
 def _show_graph(field):
     """
@@ -237,13 +289,27 @@ def _show_graph(field):
     taps the screen (or 10 s on non-touch builds).  Clears screen before
     reading so the user sees a brief 'Reading SD...' message.
     """
-    global graph_mod
+    global graph_mod, sd_ok
     if graph_mod is None:
         try:
             import graph as _g
             graph_mod = _g
         except Exception as e:
             print("[Graph] Import error:", e)
+            return
+    # Ensure SD is mounted — remount if it failed at boot
+    if not sdlog.is_mounted():
+        display.fill_screen(display.BLACK)
+        msg = 'Mounting SD card...'
+        display.draw_text(msg, (display.W - display.text_px(msg, 1)) // 2, 150,
+                          display.YELLOW, display.BLACK, 1)
+        sd_ok = sdlog.init()
+        if not sd_ok:
+            display.fill_screen(display.BLACK)
+            err = 'SD card not available'
+            display.draw_text(err, (display.W - display.text_px(err, 1)) // 2, 150,
+                              display.RED, display.BLACK, 1)
+            time.sleep(2)
             return
     # Brief loading screen
     display.fill_screen(display.BLACK)
@@ -252,9 +318,28 @@ def _show_graph(field):
                       (display.W - display.text_px(ldg, 1)) // 2, 150,
                       display.CYAN, display.BLACK, 1)
     # Render graph (clears screen and draws)
-    graph_mod.draw(field, show_f)
+    gc.collect()
+    try:
+        graph_mod.draw(field, show_f)
+    except Exception as e:
+        print("[Graph] Draw error:", e)
+        sdlog.errlog('[Graph] ' + str(e))
+        err_str = str(e)[:28]
+        display.fill_screen(display.BLACK)
+        display.draw_text(err_str,
+                          (display.W - display.text_px(err_str, 1)) // 2, 150,
+                          display.RED, display.BLACK, 1)
+        time.sleep(2)
+        return
     # Wait for a tap (or 10 s timeout on non-touch hardware)
     if touch_mod:
+        # Step 1: wait for the opening tap to clear so it can't immediately dismiss
+        deadline = time.ticks_add(time.ticks_ms(), 300)
+        while time.ticks_diff(deadline, time.ticks_ms()) > 0:
+            if touch_mod.T_IRQ.value() != 0:
+                break
+            time.sleep_ms(20)
+        # Step 2: wait for a fresh tap to dismiss
         touched = False
         while not touched:
             try:
@@ -278,6 +363,9 @@ def _show_graph(field):
         time.sleep(10)
     # Clear graph before dashboard redraws
     display.fill_screen(display.BLACK)
+    # Wait for T_IRQ to go high (finger fully lifted) before returning to dashboard.
+    # Uses T_IRQ directly — no SPI reads, no risk of leaving the bus in a slow state.
+    _drain_touch()
 loop_count = 0
 NTP_RESYNC_CYCLES = int(3600 / LOG_INTERVAL)  # resync every hour
 WIFI_CHECK_CYCLES = int(60 / LOG_INTERVAL)    # check wifi every minute
@@ -358,28 +446,37 @@ while True:
     unit = "F" if show_f else "C"
     print("[Data] CO2:{} T:{:.1f}{} H:{:.1f}% L:{}lux P:{:.0f}hPa {}".format(
         co2, temp_val, unit, hum, lux, pressure, time_str))
+    batt_pct, batt_v = read_battery_pct()
+    if batt_pct >= 0:
+        _batt_samples.append(batt_v)
+        if len(_batt_samples) == _BATT_WINDOW:
+            _charging = (_batt_samples[-1] - _batt_samples[0]) > 0.01
+    else:
+        _charging = False
+    charging = _charging
+    display.fill_screen(display.BLACK)
     display.draw_dashboard(co2, temp_val, hum, lux=lux, pressure=pressure,
                            sd_free=sdlog.free_space(),
                            status=status, unit_label=unit,
                            time_str=time_str, date_str=date_str,
-                           batt_pct=read_battery_pct())
+                           batt_pct=batt_pct, charging=charging)
     if sd_ok and time_str:
         lt = time.localtime(time.time() + TIMEZONE_OFFSET * 3600)
         if not sdlog.log(date_str + " " + time_str, co2, temp_c_log, hum, lux, pressure, lt):
             print("[Main] SD log failed, remounting...")
             sd_ok = sdlog.init()
     # LED: green=good, yellow=fair, red=poor CO2
-    if co2 > 0 and co2 < 1000:
+    if co2 > 0 and co2 < CO2_WARN_PPM:
         set_led(0, 1, 0)
-    elif co2 >= 1000 and co2 < 1500:
+    elif co2 >= CO2_WARN_PPM and co2 < CO2_ALERT_PPM:
         set_led(1, 1, 0)
     else:
         set_led(1, 0, 0)
     # Audio alerts
     try:
-        if co2 >= 1500:
+        if co2 >= CO2_ALERT_PPM:
             audio.alert_tone()
-        if hum >= 80:
+        if hum >= HUMIDITY_ALERT_PCT:
             audio.beep(600, 200)
     except:
         pass
@@ -399,6 +496,7 @@ while True:
 
                 if zone == 'temp':
                     print("[Touch] TEMP graph")
+                    touch_prev = True
                     _show_graph('temp_c')
                     gc.collect()
                     break  # exit touch loop → main loop redraws dashboard
@@ -406,11 +504,13 @@ while True:
                 elif zone == 'wifi':
                     # Show WiFi network details (reconnect if not connected)
                     if not wifi.is_connected():
+                        display.fill_screen(display.BLACK)
                         display.draw_card(
                             TOUCH_ZONES['wifi'][0], TOUCH_ZONES['wifi'][1],
                             _card_w, _card_h,
                             "WIFI", "...", "connecting", display.YELLOW)
                         ip, wifi_ok = wifi.connect_multi(WIFI_NETWORKS)
+                    display.fill_screen(display.BLACK)
                     ifcfg = wifi.wlan.ifconfig() if wifi.is_connected() else None
                     ox = _x0
                     oy = _row3_y
@@ -422,7 +522,6 @@ while True:
                         display.draw_text("IP: " + ifcfg[0], ox + 8, oy + 6, display.GREEN, display.DKBLUE, 1)
                         display.draw_text("GW: " + ifcfg[2], ox + 8, oy + 26, display.WHITE, display.DKBLUE, 1)
                         display.draw_text("DNS: " + ifcfg[3], ox + 8, oy + 46, display.WHITE, display.DKBLUE, 1)
-                        display.draw_text("Mask: " + ifcfg[1], ox + 240, oy + 6, display.LTGRAY, display.DKBLUE, 1)
                         print("[Touch] WiFi IP:{} GW:{} DNS:{} Mask:{}".format(*ifcfg))
                     else:
                         display.draw_text("WiFi not connected", ox + 8, oy + 26, display.RED, display.DKBLUE, 1)
@@ -438,6 +537,7 @@ while True:
                             synced = True
                         except:
                             pass
+                    display.fill_screen(display.BLACK)
                     ts = get_time_str() if ntp_ok else "--:--"
                     ds = get_date_str() if ntp_ok else "--"
                     utc_t = time.localtime()
@@ -454,14 +554,49 @@ while True:
                     ntp_str = "synced" if synced else "failed"
                     ntp_clr = display.GREEN if synced else display.RED
                     display.draw_text("NTP: " + ntp_str, ox + 240, oy + 6, ntp_clr, display.DKBLUE, 1)
-                    display.draw_text("TZ: UTC{:+d}".format(TIMEZONE_OFFSET), ox + 240, oy + 26, display.LTGRAY, display.DKBLUE, 1)
+                    tz_now = _tz()
+                    dst_str = " DST" if tz_now != TIMEZONE_OFFSET else ""
+                    display.draw_text("TZ: UTC{:+d}{}".format(tz_now, dst_str), ox + 240, oy + 26, display.LTGRAY, display.DKBLUE, 1)
                     uptime_s = time.ticks_ms() // 1000
                     up_h, up_m = divmod(uptime_s // 60, 60)
                     display.draw_text("Up: {}h {}m".format(up_h, up_m % 60), ox + 240, oy + 46, display.LTGRAY, display.DKBLUE, 1)
                     print("[Touch] Time:{} {} NTP:{}".format(ts, ds, ntp_str))
 
+                elif zone == 'sd':
+                    # Show SD card file listing
+                    display.fill_screen(display.BLACK)
+                    ox = _x0
+                    oy = _row3_y
+                    ow = 3 * _card_w + 2 * _gap
+                    oh = _card_h
+                    display.fill_rect(ox, oy, ow, oh, display.DKBLUE)
+                    display.round_rect(ox, oy, ow, oh, display.CYAN, 2)
+                    if sdlog.is_mounted():
+                        try:
+                            files = sorted(os.listdir('/sd'))
+                            lx = ox + 8
+                            ly = oy + 6
+                            for fname in files[:4]:  # max 4 rows fit in card height
+                                try:
+                                    sz = os.stat('/sd/' + fname)[6]
+                                    sz_str = '{:.1f}k'.format(sz / 1024) if sz >= 1024 else '{}b'.format(sz)
+                                    line = fname + '  ' + sz_str
+                                except:
+                                    line = fname
+                                display.draw_text(line, lx, ly, display.GREEN, display.DKBLUE, 1)
+                                ly += 18
+                            if not files:
+                                display.draw_text('Empty', lx, oy + 26, display.LTGRAY, display.DKBLUE, 1)
+                        except Exception as e:
+                            display.draw_text('Read error', ox + 8, oy + 26, display.RED, display.DKBLUE, 1)
+                            print("[Touch] SD listdir error:", e)
+                    else:
+                        display.draw_text('Not mounted', ox + 8, oy + 26, display.RED, display.DKBLUE, 1)
+                    print("[Touch] SD file list")
+
                 elif zone in _GRAPH_ZONES:
                     print("[Touch] {} graph".format(zone.upper()))
+                    touch_prev = True
                     _show_graph(_GRAPH_ZONES[zone])
                     gc.collect()
                     break
@@ -498,4 +633,5 @@ while True:
     gc.collect()
   except Exception as e:
     print("[Main] Loop error:", e)
+    sdlog.errlog('[Main] ' + str(e))
 

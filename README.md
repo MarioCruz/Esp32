@@ -10,14 +10,18 @@ Built to work with the [EnvMonitor](https://github.com/MarioCruz/EnvMonitor) pro
 
 - 3x3 dashboard with sensor cards (CO2, Temp C/F, Humidity, Light, Air Quality, Pressure, SD usage, WiFi status, Time/Date)
 - Animated boot sequence with logo reveal, scan lines, progress bar
-- SD card CSV data logging with daily file rotation (envlog_YYMMDD.csv)
+- SD card CSV data logging with daily file rotation (`envlog_YYMMDD.csv`)
+- Error logging to `/sd/error.log` for diagnostics
 - WiFi auto-reconnect (checks every 60s)
 - NTP time sync with hourly resync
 - RGB LED status indicator (green=good, yellow=fair, red=poor CO2)
 - Temperature alternates between Celsius and Fahrenheit each refresh cycle
 - SHT4x as backup temp/humidity sensor when SCD4x is unavailable
-- Touchscreen support (E32R40T) — tap dashboard cards for interactive controls
-- Audio alerts for high CO2 and humidity
+- Audio alerts for high CO2 (≥1500 ppm) and humidity (≥80%)
+- Touchscreen support (E32R40T) — tap any sensor card to view history graphs
+- Full-screen history graphs from SD card data with stats and time axis
+- WiFi configuration UI — scan, add, and save networks from the device
+- On-screen QWERTY keyboard for text entry
 
 ## Hardware
 
@@ -93,12 +97,16 @@ Built to work with the [EnvMonitor](https://github.com/MarioCruz/EnvMonitor) pro
 
 | File | Description |
 |------|-------------|
-| `main.py` | Main loop — boot sequence, sensor reads, dashboard updates, SD logging |
+| `main.py` | Main loop — boot sequence, sensor reads, dashboard, SD logging, touch handler |
 | `display.py` | ST7796S driver, drawing primitives, boot animations, dashboard UI |
 | `font16.py` | 16x16 bitmap font with letters, numbers, symbols |
-| `wifi.py` | WiFi connection manager with auto-reconnect |
-| `sdlog.py` | SD card CSV logger with daily file rotation |
-| `sdcard.py` | MicroPython SD card SPI driver |
+| `wifi.py` | WiFi connection manager with auto-reconnect and network scanning |
+| `sdlog.py` | SD card CSV logger with daily rotation and error logging |
+| `sdcard.py` | MicroPython SD card SPI driver with write timeout protection |
+| `graph.py` | Full-screen history graphs from SD card CSV data |
+| `keyboard.py` | On-screen QWERTY keyboard for touchscreen text input |
+| `wifi_config_ui.py` | Touchscreen UI for managing WiFi networks |
+| `wifi_config_store.py` | Persistent WiFi network storage (JSON on SD card) |
 | `scd4x.py` | SCD4x CO2/temp/humidity sensor driver |
 | `sht4x.py` | SHT4x temperature/humidity sensor driver (backup) |
 | `veml7700.py` | VEML7700 ambient light sensor driver |
@@ -119,24 +127,28 @@ Built to work with the [EnvMonitor](https://github.com/MarioCruz/EnvMonitor) pro
 
 ```bash
 pip install mpremote
-mpremote connect /dev/cu.usbserial-210 cp config.py :config.py
-mpremote connect /dev/cu.usbserial-210 cp main.py :main.py
-mpremote connect /dev/cu.usbserial-210 cp display.py :display.py
-mpremote connect /dev/cu.usbserial-210 cp font16.py :font16.py
-mpremote connect /dev/cu.usbserial-210 cp wifi.py :wifi.py
-mpremote connect /dev/cu.usbserial-210 cp sdlog.py :sdlog.py
-mpremote connect /dev/cu.usbserial-210 cp sdcard.py :sdcard.py
-mpremote connect /dev/cu.usbserial-210 cp scd4x.py :scd4x.py
-mpremote connect /dev/cu.usbserial-210 cp sht4x.py :sht4x.py
-mpremote connect /dev/cu.usbserial-210 cp veml7700.py :veml7700.py
-mpremote connect /dev/cu.usbserial-210 cp mpl3115a2.py :mpl3115a2.py
-mpremote connect /dev/cu.usbserial-210 cp touch.py :touch.py
-mpremote connect /dev/cu.usbserial-210 cp audio.py :audio.py
-mpremote connect /dev/cu.usbserial-210 cp logo.bin :logo.bin
-mpremote connect /dev/cu.usbserial-210 mkdir :utils
-mpremote connect /dev/cu.usbserial-210 cp utils/test_touch.py :utils/test_touch.py
-mpremote connect /dev/cu.usbserial-210 cp utils/test_touch_raw.py :utils/test_touch_raw.py
-mpremote connect /dev/cu.usbserial-210 reset
+mpremote cp config.py :config.py
+mpremote cp main.py :main.py
+mpremote cp display.py :display.py
+mpremote cp font16.py :font16.py
+mpremote cp wifi.py :wifi.py
+mpremote cp sdlog.py :sdlog.py
+mpremote cp sdcard.py :sdcard.py
+mpremote cp graph.py :graph.py
+mpremote cp keyboard.py :keyboard.py
+mpremote cp wifi_config_ui.py :wifi_config_ui.py
+mpremote cp wifi_config_store.py :wifi_config_store.py
+mpremote cp scd4x.py :scd4x.py
+mpremote cp sht4x.py :sht4x.py
+mpremote cp veml7700.py :veml7700.py
+mpremote cp mpl3115a2.py :mpl3115a2.py
+mpremote cp touch.py :touch.py
+mpremote cp audio.py :audio.py
+mpremote cp logo.bin :logo.bin
+mpremote mkdir :utils
+mpremote cp utils/test_touch.py :utils/test_touch.py
+mpremote cp utils/test_touch_raw.py :utils/test_touch_raw.py
+mpremote reset
 ```
 
 ### Configuration (config.py)
@@ -144,6 +156,7 @@ mpremote connect /dev/cu.usbserial-210 reset
 ```python
 WIFI_SSID = "YourNetwork"
 WIFI_PASSWORD = "YourPassword"
+WIFI_NETWORKS = [("YourNetwork", "YourPassword")]  # list for multi-network
 TIMEZONE_OFFSET = -5        # UTC offset in hours
 LOG_INTERVAL = 5            # Seconds between readings
 TOUCH_ENABLED = True        # Set False for E32N40T (no touch panel)
@@ -153,8 +166,14 @@ TOUCH_ENABLED = True        # Set False for E32N40T (no touch panel)
 
 Data is logged to CSV files on the SD card with daily rotation:
 - Files named `envlog_YYMMDD.csv` (e.g. `envlog_260214.csv`)
-- Columns: timestamp, co2, temp_c, humidity, lux, pressure_hpa
+- Columns: `timestamp, co2, temp_c, humidity, lux, pressure_hpa`
+- Errors logged to `error.log` with millisecond timestamps
 - Format SD card as FAT32 (MBR) for full capacity
+
+Read error log:
+```bash
+mpremote exec "f=open('/sd/error.log');print(f.read());f.close()"
+```
 
 ### Touch Screen (E32R40T only)
 
@@ -164,16 +183,42 @@ The E32R40T board has an XPT2046 resistive touch controller sharing the SPI bus 
 TOUCH_ENABLED = True   # True for E32R40T, False for E32N40T
 ```
 
-When enabled, tap dashboard cards for interactive controls:
+Tap dashboard cards for interactive views:
 
 | Card | Action |
 |------|--------|
-| **TEMP** | Toggle between Celsius and Fahrenheit |
-| **CO2** | Show air quality detail (Good / Ventilate / Poor / Danger) |
-| **WIFI** | Show network details — IP, gateway, DNS, subnet mask |
-| **TIME** | NTP resync, show local time, UTC, timezone, uptime |
+| **CO2** | Full-screen history graph |
+| **TEMP** | Full-screen history graph (current C/F preference) |
+| **HUMID** | Full-screen history graph |
+| **LIGHT** | Full-screen history graph |
+| **PRESSURE** | Full-screen history graph |
+| **SD** | File listing with sizes |
+| **WIFI** | Network details — IP, gateway, DNS |
+| **TIME** | NTP resync, local time, UTC, timezone, uptime |
+| **Status bar** | WiFi configuration UI |
 
-Touch info overlays appear on the bottom row and clear on the next sensor refresh.
+Tap the screen to dismiss a graph and return to the dashboard.
+
+### History Graphs
+
+Tapping any sensor card opens a full-screen line graph showing historical data from SD card logs:
+
+- Reads up to 100 data points from dated log files
+- Title bar shows field name, point count, and "tap to exit"
+- Stats bar shows min / max / current value with unit
+- Horizontal grid lines at 25%, 50%, 75%
+- X-axis labels show first and last timestamps
+- Memory-safe: trims data per-file, never accumulates more than 100 floats
+
+### WiFi Configuration
+
+Tap the status bar (bottom of screen) to open the WiFi configuration UI:
+
+- View all saved networks
+- **Scan** — discover nearby networks with signal strength indicator
+- **Manual** — enter SSID and password with the on-screen keyboard
+- Networks saved to `/sd/wifi_networks.json` and used on next boot
+- Passwords must be 8+ characters or empty (open network)
 
 ### Utilities
 

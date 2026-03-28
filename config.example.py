@@ -19,3 +19,11 @@ I2C_FREQUENCY = 100000
 
 # Timezone offset from UTC (e.g., US Eastern = -5)
 TIMEZONE_OFFSET = -5
+
+# Logging interval (seconds)
+LOG_INTERVAL = 5
+
+# Alert thresholds
+CO2_WARN_PPM       = 1000  # CO2 level for yellow LED (ppm)
+CO2_ALERT_PPM      = 1500  # CO2 level for red LED + audio alert (ppm)
+HUMIDITY_ALERT_PCT = 80    # Humidity level for audio alert (%)

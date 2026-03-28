@@ -73,7 +73,7 @@ class Keyboard:
             elif pos is None:
                 touch_prev = False
             
-            time.sleep_ms(50)
+            time.sleep_ms(20)
     
     def _draw_prompt(self, prompt):
         """Draw prompt text"""
@@ -198,14 +198,15 @@ class Keyboard:
                         key_x = row_x + key_idx * (self.key_size + self.key_gap)
                         if x < key_x + self.key_size:
                             key = row[key_idx]
-                            # Flash key
-                            self._draw_key(key, key_x, self.kb_y + row_idx * (self.key_size + self.key_gap), True)
-                            time.sleep_ms(100)
-                            self._draw_key(key, key_x, self.kb_y + row_idx * (self.key_size + self.key_gap), False)
-                            # Add to buffer
+                            # Update buffer immediately so input feels instant
                             if len(self.input_buffer) < 80:
                                 char = key.upper() if self.shift_active and key.isalpha() else key
                                 self.input_buffer += char
                                 self._draw_input_field()
+                            # Brief key flash as visual confirmation
+                            key_row_y = self.kb_y + row_idx * (self.key_size + self.key_gap)
+                            self._draw_key(key, key_x, key_row_y, True)
+                            time.sleep_ms(20)
+                            self._draw_key(key, key_x, key_row_y, False)
         
         return None
